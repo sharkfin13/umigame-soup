@@ -89,6 +89,11 @@ button:disabled{opacity:.45;cursor:default}
     <div id="puzzle">部屋を作った人が出題するのを待っています。</div>
   </div>
 
+  <div class="card hidden" id="hintCard">
+    <h2>💡 ヒント</h2>
+    <div id="hints"></div>
+  </div>
+
   <div class="card hidden" id="result">
     <h2 id="winner"></h2>
     <div class="small">真相</div>
@@ -101,6 +106,8 @@ button:disabled{opacity:.45;cursor:default}
     <h2 style="margin-top:12px">真相を答える</h2>
     <form class="row" id="solveForm"><input id="solution" maxlength="300" placeholder="何があったのかを文章で"><button id="solveBtn">解答</button></form>
     <p class="small">解答を間違えると、20秒間は解答できません。</p>
+    <button class="sub" id="hintBtn" type="button">💡 ヒントを出す</button>
+    <p class="small">ヒントは全員に見えます。出題から30秒後に使えて、次のヒントも30秒あけます。</p>
   </div>
 
   <div class="card">
@@ -115,7 +122,7 @@ button:disabled{opacity:.45;cursor:default}
 'use strict';
 const $ = id => document.getElementById(id);
 const PREFIX = 'umigame-sf13-';
-const MAX_PLAYERS = 8, ASK_WAIT = 5000, SOLVE_WAIT = 20000;
+const MAX_PLAYERS = 8, ASK_WAIT = 5000, SOLVE_WAIT = 20000, HINT_WAIT = 30000;
 const FAST_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
 const SMART_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
 const store = {
@@ -125,9 +132,10 @@ const store = {
 
 let isHost = false, peer = null, hostConn = null, apiKey = '', myId = '', roomCode = '';
 // 全員に配る状態。真相は決着するまで入れない
-let state = { phase:'wait', round:0, title:'', puzzle:'', truth:'', winner:'', players:[], log:[] };
+let state = { phase:'wait', round:0, title:'', puzzle:'', truth:'', winner:'', players:[], log:[], hints:[], hintTotal:0 };
 
 // 部屋を作った人だけが持つ情報
+let hintAt = 0;
 let secret = null, queue = Promise.resolve(), generating = false;
 const members = new Map(); // id -> {name, score, conn, online, askAt, solveAt, pending}
 const usedTitles = [];
@@ -183,9 +191,9 @@ async function makePuzzle(level){
   const themes = ['レストラン','雨の日','病院','学校','電車','誕生日','山小屋','図書館','海','引っ越し','写真','時計','エレベーター','コンビニ','手紙','キャンプ'];
   const theme = themes[Math.floor(Math.random() * themes.length)];
   const p = await gemini(SMART_MODELS,
-    'あなたは水平思考クイズ(ウミガメのスープ)の出題者です。完全オリジナルの日本語の問題を1つ作ります。有名な既存問題は使いません。子どもも遊ぶので、残酷な描写、自殺、虐待、性的な内容は使いません。問題文は不思議に見える2〜4文。真相は現実的で矛盾がなく、はい/いいえの質問を重ねれば推理できるものにします。keyPointsには正解と認めるのに必要な要点を2〜3個書きます。',
+    'あなたは水平思考クイズ(ウミガメのスープ)の出題者です。完全オリジナルの日本語の問題を1つ作ります。有名な既存問題は使いません。子どもも遊ぶので、残酷な描写、自殺、虐待、性的な内容は使いません。問題文は不思議に見える2〜4文。真相は現実的で矛盾がなく、はい/いいえの質問を重ねれば推理できるものにします。keyPointsには正解と認めるのに必要な要点を2〜3個書きます。hintsには推理を助ける短いヒントを3個、弱い順に書きます(1個目は注目する場所、2個目はもう少し具体的、3個目はかなり核心に近いもの)。どのヒントも真相そのものは言いません。',
     `難易度: ${level}\nお題の雰囲気: ${theme}\n次の題名とは違う話にする: ${usedTitles.join('、') || 'なし'}`,
-    S({ title:STR, puzzle:STR, truth:STR, keyPoints:{ type:'ARRAY', items:STR } }));
+    S({ title:STR, puzzle:STR, truth:STR, keyPoints:{ type:'ARRAY', items:STR }, hints:{ type:'ARRAY', items:STR } }));
   if (!p.puzzle || !p.truth) throw new Error('問題を作れませんでした。もう一度押してね');
   return p;
 }
@@ -228,6 +236,7 @@ function done(id){
 
 function handle(id, data){
   const m = members.get(id);
+  if (m && data?.type === 'hint') return giveHint(id, data.round);
   if (!m || !data || (data.type !== 'ask' && data.type !== 'solve')) return;
   const solve = data.type === 'solve';
   const text = cleanText(data.text, solve ? 300 : 100);
@@ -269,6 +278,16 @@ function handle(id, data){
   });
 }
 
+// ヒントは全員に同時に見せる。AIは呼ばず、出題時に作ったものを順に出す
+function giveHint(id, round){
+  if (state.phase !== 'play' || round !== state.round || state.hints.length >= state.hintTotal) return;
+  const wait = hintAt - Date.now();
+  if (wait > 0) return tell(id, `次のヒントまで、あと${Math.ceil(wait/1000)}秒`);
+  hintAt = Date.now() + HINT_WAIT;
+  state.hints.push({ who:members.get(id).name, text:secret.hints[state.hints.length] });
+  broadcast();
+}
+
 function finish(winnerText){
   state.phase = 'end';
   state.winner = winnerText;
@@ -282,9 +301,10 @@ async function startRound(){
   notice('AIが問題を作っています…', true);
   try {
     const p = await makePuzzle($('level').value);
-    secret = { puzzle:p.puzzle, truth:p.truth, keyPoints:p.keyPoints || [] };
+    secret = { puzzle:p.puzzle, truth:p.truth, keyPoints:p.keyPoints || [], hints:(p.hints || []).map(h => cleanText(h, 200)).filter(Boolean).slice(0, 3) };
+    hintAt = Date.now() + HINT_WAIT;
     usedTitles.push(p.title);
-    state = { ...state, phase:'play', round:state.round + 1, title:p.title, puzzle:p.puzzle, truth:'', winner:'', log:[] };
+    state = { ...state, phase:'play', round:state.round + 1, title:p.title, puzzle:p.puzzle, truth:'', winner:'', log:[], hints:[], hintTotal:secret.hints.length };
     for (const m of members.values()){ m.askAt = 0; m.solveAt = 0; }
     notice('');
   } catch (e){ notice(e.message, true); }
@@ -390,6 +410,15 @@ function render(){
   $('puzzle').textContent = state.phase === 'wait' ? '部屋を作った人が出題するのを待っています。' : state.puzzle;
   $('play').classList.toggle('hidden', state.phase !== 'play');
   $('result').classList.toggle('hidden', state.phase !== 'end');
+  $('hintCard').classList.toggle('hidden', state.phase === 'wait' || !state.hints.length);
+  $('hints').replaceChildren(...state.hints.map((h, i) => {
+    const item = el('div', 'item');
+    item.append(el('div', 'who', `ヒント${i + 1}(${h.who}さんが使用)`), el('div', '', h.text));
+    return item;
+  }));
+  const left = state.hintTotal - state.hints.length;
+  $('hintBtn').disabled = left <= 0;
+  $('hintBtn').textContent = left > 0 ? `💡 ヒントを出す(残り${left})` : '💡 ヒントはもうありません';
   $('winner').textContent = state.winner;
   $('truth').textContent = state.truth;
   $('startBtn').disabled = generating || state.phase === 'play';
@@ -418,6 +447,10 @@ function send(type, input){
 $('askForm').onsubmit = e => { e.preventDefault(); send('ask', $('question')); };
 $('solveForm').onsubmit = e => { e.preventDefault(); send('solve', $('solution')); };
 $('startBtn').onclick = startRound;
+$('hintBtn').onclick = () => {
+  const msg = { type:'hint', round:state.round };
+  if (isHost) handle(myId, msg); else hostConn.send(msg);
+};
 $('giveUpBtn').onclick = () => { if (state.phase === 'play' && confirm('真相を全員に公開しますか?')) finish('今回は勝者なし'); };
 $('copyBtn').onclick = async () => {
   const url = `${location.origin}${location.pathname}?room=${roomCode}`;
